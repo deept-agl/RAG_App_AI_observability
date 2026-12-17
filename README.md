@@ -1,246 +1,98 @@
-# Snowflake AI Observability for Agentic Applications
+# Snowflake AI Observability with TruLens: evaluate a Cortex Search RAG app before production
 
-Build an agentic RAG application in Snowflake, evaluate its quality, and use TruLens to observe and improve it before production.
+**Build a RAG app on clinical-trial PDFs with Snowflake Cortex (`PARSE_DOCUMENT`, Cortex Search, `COMPLETE`), then trace and score two versions of it with TruLens and the RAG Triad (context relevance, groundedness, answer relevance) in Snowflake AI Observability.**
 
-![CProject Arch](arch_diag1.png)
+![Architecture](arch_diag1.png)
 
-## Project Goal
-
-A working AI application is not automatically production ready.
-
-This project demonstrates a simple production-readiness flow:
-
-**Build → Observe → Evaluate → Compare → Improve → Deploy**
-
-The use case is a clinical study RAG application built on RECOVERY trial documents.
+▶️ **Video walkthroughs:**
+[Part 1: Production-Ready AI Agent](https://youtu.be/jNx0AeCX_8U) · [Part 2: AI Observability with TruLens](https://youtu.be/Ikz3SwmvPkM)
 
 ---
 
-## Part 1: Build the Agentic Application
+## What this project does
 
-The source documents are uploaded to Snowflake, parsed, chunked, indexed with Cortex Search, and used by the RAG application.
+A working AI app isn't automatically production ready. This project follows **Build → Observe → Evaluate → Compare → Improve → Deploy** on a real use case: questions about the RECOVERY clinical trial documents.
 
-```text
-Clinical Study PDFs
-        ↓
-Snowflake Stage
-        ↓
-PARSE_DOCUMENT
-        ↓
-Chunking
-        ↓
-Cortex Search
-        ↓
-Cortex LLM
-        ↓
-Agentic RAG Application
+1. **Build:** 5 RECOVERY trial PDFs are parsed with `PARSE_DOCUMENT` (layout mode), split into 1,400-character chunks with 200 overlap, tagged by document type and indexed by a Cortex Search service (`snowflake-arctic-embed-l-v2.0`). `mistral-large2` answers from the retrieved chunks.
+2. **Evaluate:** a notebook wraps the app with TruLens as two versions of `clinical_study_information_rag`:
+   - `baseline_v1`: basic prompt, `top_k = 3`
+   - `grounded_v2`: strict grounding and "I don't know" when the documents don't say, `top_k = 4`
+3. Both run over a curated question set with ground-truth answers, and the RAG Triad metrics are computed and compared in Snowsight.
+4. **Deploy:** a Streamlit in Snowflake app ("Clinical Study Information Assistant") uses the grounded settings.
+
+## Architecture
+
+```mermaid
+flowchart TB
+    PDF["5 RECOVERY trial PDFs"] --> ST[("DOCUMENT_STAGE")]
+    ST -->|PARSE_DOCUMENT layout| PD[("PARSED_DOCUMENTS")]
+    PD -->|SPLIT_TEXT_RECURSIVE_CHARACTER<br/>1400 / 200| CH[("DOCUMENT_CHUNKS")]
+    CH --> CS{{"Cortex Search<br/>CLINICAL_STUDY_SEARCH_SERVICE"}}
+    CSV["Eval_dataset…csv<br/>QUERY + GROUND_TRUTH"] --> EV[("CLINICAL_STUDY_EVAL_DATA")]
+    CS --> APP["RAG app<br/>retrieve → mistral-large2"]
+    APP --> NB["Notebook + TruLens<br/>baseline_v1 vs grounded_v2"]
+    EV --> NB
+    NB --> OBS["Snowsight<br/>AI & ML → Evaluations<br/>traces + RAG Triad"]
+    APP --> UI["Streamlit app"]
 ```
 
-A curated evaluation dataset containing `QUERY` and `GROUND_TRUTH_RESPONSE` is also prepared for testing the application.
+## Prerequisites
 
----
+- A Snowflake account with `ACCOUNTADMIN` in a region where Cortex Search, `PARSE_DOCUMENT`, `mistral-large2` and AI Observability are available (or cross-region inference turned on).
+- Snowflake Notebooks on Container Runtime (`.snowflake/settings.json` uses `SYSTEM_COMPUTE_POOL_CPU`, Python 3.12, PyPI access).
+- Python packages (installed in the notebook from [`requirements.txt`](01_AI_Observability/requirements.txt)): `snowflake-ml-python`, `snowflake`, `trulens-core`, `trulens-providers-cortex`, `trulens-connectors-snowflake`.
 
-## Part 2: AI Observability with TruLens
+## Setup and run order
 
-The same application is instrumented with TruLens and evaluated across two versions:
-
-```text
-baseline_v1
-top_k = 3
-Basic prompt
+```bash
+git clone https://github.com/deept-agl/RAG_App_AI_observability.git
 ```
 
-```text
-grounded_v2
-top_k = 4
-Strict grounding prompt
-```
+| # | Step | What happens |
+|---|---|---|
+| 1 | `00_setup/setup.sql`, **down to the file format** | Creates `CLINICAL_STUDY_AI_DB` (`RAG`, `OBSERVABILITY`), warehouse `CLINICAL_STUDY_AI_WH`, grants `CORTEX_USER` and `CREATE EXTERNAL AGENT`, and creates `DOCUMENT_STAGE`, `EVALUATION_STAGE` and a CSV format. |
+| 2 | Snowsight upload | Upload the 5 PDFs from `source files/Clinical_study pdf files/` to `RAG.DOCUMENT_STAGE`, and `source files/Eval_dataset_recovery_clinical_study.csv` to `RAG.EVALUATION_STAGE`. |
+| 3 | Rest of `setup.sql` | Parses the PDFs, chunks them, creates the Cortex Search service, and loads the evaluation set. The last two queries show chunks per document type and the number of evaluation questions. |
+| 4 | `01_AI_Observability/CLINICAL_STUDY_OBSERVABILITY.ipynb` | Import into Snowflake Notebooks (container runtime) next to `requirements.txt` and run all cells. It builds both app versions, registers them with TruLens, runs the evaluation set as two runs and computes `answer_relevance`, `context_relevance` and `groundedness`. |
+| 5 | Snowsight > AI & ML > Evaluations | Open `clinical_study_information_rag`, compare the two runs, and drill into traces (retrieved chunks, prompt, answer, scores). |
+| 6 | `STREAMLIT_APP/` | Create a Streamlit app in Snowflake from these files (or `snow streamlit deploy` from that folder using `snowflake.yml`). |
 
-We inspect execution traces and compare the application using the RAG Triad:
+No secrets: everything runs inside your Snowflake session.
 
-- **Context Relevance**: Did retrieval find the right information?
-- **Groundedness**: Is the answer supported by the retrieved context?
-- **Answer Relevance**: Does the response answer the user's question?
+## Expected output
 
----
+- `DOCUMENT_CHUNKS` has chunks for 5 document types: `TRIAL_PROTOCOL`, `DMC_CHARTER`, `PARTICIPANT_INFORMATION`, `FOLLOW_UP_CRF`, `SAE_FORM`.
+- A test question like "What four general eligibility conditions must a patient meet?" returns an answer with sources.
+- In Evaluations, two runs with RAG Triad scores per question. `grounded_v2` should score higher on groundedness, because it refuses to answer beyond the retrieved text.
 
-## Repository Structure
+## Troubleshooting
 
-```text
-RAG_App_AI_observability/
-│
-├── .snowflake/
-│   ├── .folder
-│   └── settings.json
-│
-├── 00_setup/
-│   ├── .folder
-│   └── setup.sql
-│
-├── 01_AI_Observability/
-│   ├── .folder
-│   ├── CLINICAL_STUDY_OBSERVABILITY.ipynb
-│   └── requirements.txt
-│
-├── STREAMLIT_APP/
-│   ├── .streamlit/
-│   ├── .folder
-│   ├── 03_STREAMLIT_APP.py
-│   ├── pyproject.toml
-│   └── snowflake.yml
-│
-├── source files/
-│   └── Clinical_study pdf files/
-│
-├── Eval_dataset_recovery_clinical_study.csv
-├── cleanup_rag_app.sql
-└── README.md
-```
+| Problem | Fix |
+|---|---|
+| `PARSED_DOCUMENTS` is empty | The PDFs weren't in the stage when you ran step 3, or the directory table wasn't refreshed. Run `ALTER STAGE CLINICAL_STUDY_AI_DB.RAG.DOCUMENT_STAGE REFRESH;` and re-run. |
+| Model or function not available | Enable cross-region inference: `ALTER ACCOUNT SET CORTEX_ENABLED_CROSS_REGION = 'ANY_REGION';` |
+| Cortex Complete 403 in the notebook | The notebook already calls `SNOWFLAKE.CORTEX.COMPLETE` through SQL instead of the REST API. Use the notebook as it is. |
+| `pip install` fails in the notebook | The notebook needs PyPI access (`PYPI_SHARED_REPOSITORY` in `.snowflake/settings.json`) on Container Runtime. |
+| Evaluation runs never finish computing | Metrics are computed by Cortex in the background. Wait a few minutes and refresh the Evaluations page. |
 
----
+## Cleanup
 
-## Run the Project
+Run `cleanup_rag_app.sql`. **First replace** `USER$DEEPTIA.PUBLIC.DEEPTIA_SERVICE_1` with your own notebook service name (`SHOW SERVICES;`). It stops the notebook service, suspends the compute pools, and drops the search service, stages, schemas, database and warehouse.
 
-### 1. Setup Snowflake Objects
+## What you'll learn
 
-Run:
+- An end-to-end RAG pipeline on Snowflake: `PARSE_DOCUMENT`, chunking, Cortex Search, `COMPLETE`
+- Instrumenting an app with TruLens and Snowflake AI Observability
+- The RAG Triad and how to read traces
+- Comparing app versions with data before you ship
 
-```text
-00_setup/setup.sql
-```
+> For learning only. Nothing here is medical advice.
+## More from DeeptiBuilds
 
-This creates the required database, schemas, warehouse, stages, parsed-document objects, chunks, Cortex Search service, and evaluation table.
+I build real Snowflake, data engineering and Gen AI projects every week and share the code here.
 
-### 2. Upload Source Documents
+[![YouTube](https://img.shields.io/badge/YouTube-@DeeptiBuilds-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://www.youtube.com/@DeeptiBuilds)
+[![LinkedIn](https://img.shields.io/badge/LinkedIn-Deepti%20Agrawal-0A66C2?style=for-the-badge&logo=linkedin&logoColor=white)](https://www.linkedin.com/in/deeptiagrawal29)
+[![Medium](https://img.shields.io/badge/Medium-Articles-000000?style=for-the-badge&logo=medium&logoColor=white)](https://medium.com/@deepti.agl2912)
 
-Upload the clinical study PDFs from:
-
-```text
-source files/Clinical_study pdf files/
-```
-
-to the Snowflake document stage created by the setup script.
-
-### 3. Load the Evaluation Dataset
-
-Use:
-
-```text
-Eval_dataset_recovery_clinical_study.csv
-```
-
-to populate the evaluation table used by the observability runs.
-
-### 4. Run AI Observability Notebook
-
-Open and run:
-
-```text
-01_AI_Observability/CLINICAL_STUDY_OBSERVABILITY.ipynb
-```
-
-The notebook:
-
-- Builds baseline and grounded application versions
-- Adds TruLens instrumentation
-- Registers application versions
-- Runs the evaluation dataset
-- Captures retrieval and generation traces
-- Computes RAG Triad metrics
-- Compares application quality
-
-### 5. Run the Streamlit Application
-
-The Streamlit files are available under:
-
-```text
-STREAMLIT_APP/
-```
-
-Main application:
-
-```text
-STREAMLIT_APP/03_STREAMLIT_APP.py
-```
-
-### 6. Review Evaluations
-
-In Snowsight, navigate to:
-
-```text
-AI & ML → Evaluations
-```
-
-Review:
-
-- Application versions
-- Evaluation runs
-- Execution traces
-- Retrieved context
-- Generated responses
-- RAG Triad metrics
-- Version comparisons
-
-### 7. Cleanup
-
-To remove the project objects, run:
-
-```text
-cleanup_rag_app.sql
-```
-
----
-
-## Tech Stack
-
-- Snowflake
-- Snowflake Cortex AI
-- Cortex Search
-- `PARSE_DOCUMENT`
-- Snowpark Python
-- TruLens
-- Snowflake AI Observability
-- Streamlit
-
----
-
-## Key Takeaway
-
-Instead of:
-
-```text
-Build → Demo → Deploy
-```
-
-Use:
-
-```text
-Build → Observe → Evaluate → Improve → Deploy
-```
-
-The goal is to understand and improve an AI application before taking it to production.
-
----
-
-## Video Series
-
-**Part 1:** Build the Agentic Application  
-YouTube: `https://youtu.be/jNx0AeCX_8U`
-
-**Part 2:** AI Observability with TruLens  
-YouTube: `https://youtu.be/n8C5ZeQs7M4`
-
----
-
-## Connect
-
-YouTube: https://youtube.com/@DeeptiBuilds  
-LinkedIn: https://linkedin.com/in/deeptiagrawal29  
-GitHub: https://github.com/deept-agl  
-Medium: https://medium.com/@deepti.agl2912
-
----
-
-## Disclaimer
-
-This project is for learning and demonstration purposes only. The clinical study content should not be used for medical advice or clinical decision-making.
+If this helped, a ⭐ on the repo helps other people find it.
